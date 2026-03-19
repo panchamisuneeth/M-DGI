@@ -1,0 +1,1099 @@
+!pip install chembl_webresource_client
+!pip install rdkit-pypi
+from chembl_webresource_client.new_client import new_client
+from rdkit import Chem
+from rdkit.Chem import AllChem
+from rdkit.Chem import Descriptors
+from rdkit import DataStructs # Import the DataStructs module
+import numpy as np
+from rdkit.Chem import MACCSkeys
+def get_smiles_from_chembl(drug_name):
+    """
+    Retrieves the SMILES string for a given drug name from ChEMBL.
+    Args:
+        drug_name (str): The name of the drug to search for.
+    Returns:
+        str: The SMILES string for the drug, or None if not found.
+    """
+    try:
+        # Create a ChEMBL client
+        molecule = new_client.molecule
+        # Search for the drug by name
+        search_results = molecule.search(drug_name)
+        # Get the first result (if any)
+        if search_results:
+            first_result = search_results[0]
+            # Extract the SMILES string
+            smiles = first_result['molecule_structures']['canonical_smiles']
+            return smiles
+        else:
+            return None  # Drug not found
+    except Exception as e:
+        print(f"Error: An error occurred while accessing ChEMBL: {e}")
+        return None
+def smiles_to_vector(smiles_string, fingerprint_type='MACCS', vector_length=167):
+    """
+    Converts a SMILES string to a numerical vector.
+
+    Args:
+        smiles_string (str): The SMILES string representing the molecule.
+        fingerprint_type (str): The type of fingerprint to use (default: 'MACCS').
+                                 Options: 'MACCS', 'Morgan'.
+        vector_length (int): The length of the output vector (default: 167 for MACCS).
+
+    Returns:
+        np.ndarray: A numerical vector representing the molecule.
+    """
+
+    mol = Chem.MolFromSmiles(smiles_string)
+
+    if mol is None or mol.GetNumAtoms() == 0:
+        return None  # Handle invalid SMILES strings
+
+    if fingerprint_type == 'MACCS':
+        fingerprint = AllChem.GetMACCSKeysFingerprint(mol)
+        #print(fingerprint.ToBitString())
+        vector = np.zeros(vector_length, dtype=np.float32)
+        DataStructs.ConvertToNumpyArray(fingerprint, vector)
+    elif fingerprint_type == 'Morgan':
+        fingerprint = AllChem.GetMorganFingerprintAsBitVect(mol, radius=2, nBits=vector_length)
+        vector = np.zeros(vector_length, dtype=float)
+        DataStructs.ConvertToNumpyArray(fingerprint, vector)
+    else:
+        raise ValueError(f"Invalid fingerprint type: {fingerprint_type}")
+
+    return vector
+
+def process_drug(drug_name):
+    smiles_string = get_smiles_from_chembl(drug_name)
+    if smiles_string:
+        vector = smiles_to_vector(smiles_string)
+        if vector is not None:
+            return drug_name, vector
+    return None
+
+import cudf
+import dask_cudf
+import dask
+import cudf
+cudf.set_option("mode.pandas_compatible", False)  # Disable pandas compatibility mode
+dgi_d_series = cudf.Series(dgi_d)
+
+dgidb_smiles_to_vect_dict = {}
+for drug_name in dgi_d_series.to_pandas(): # Convert to pandas for iteration
+    result = process_drug(drug_name)
+    if result:
+        dgidb_smiles_to_vect_dict[result[0]] = result[1]
+
+dgi['SMILES_Vector'] = dgi['drug_name'].apply(lambda x: dgidb_smiles_to_vect_dict.get(x, None))
+#dgi = dgi.assign(SMILES_Vector=lambda x: dgidb_smiles_to_vect_dict.get(x, None))
+dgi = dgi[dgi['SMILES_Vector'].notna()]
+dgi = dgi.reset_index(drop=True)
+
+
+
+
+import requests
+import pandas as pd
+
+def get_uniprot_go_terms(gene_name):
+    """Fetch GO terms for a given gene from UniProt."""
+    url = f'https://rest.uniprot.org/uniprotkb/search?query={gene_name}&fields=accession,go_id&format=json'
+    response = requests.get(url)
+
+    if response.status_code != 200:
+        return None
+
+    data = response.json()
+    go_terms = []
+
+    for entry in data.get("results", []):
+        if "uniProtKBCrossReferences" in entry:
+            for ref in entry["uniProtKBCrossReferences"]:
+                if ref["database"] == "GO":
+                  go_terms.append(ref["properties"][0]['value'][2:])
+
+    return go_terms if go_terms else None
+
+
+
+
+dgi["GO_Terms"] = dgi["gene_name"].apply(lambda gene: get_uniprot_go_terms(gene) if pd.notna(gene) else None)
+
+
+import pandas as pd
+from gensim.models import Word2Vec
+import numpy as np
+import ast
+
+# Assuming filtered_drugbank is your DataFrame
+
+# Prepare pathway data
+
+pathway_data = dgi_p['GO_Terms'].apply(ast.literal_eval)  # Assuming ';' as delimiter
+
+# Train Word2Vec model
+model = Word2Vec(pathway_data, vector_size=100, window=1, min_count=1, workers=4) # Adjust parameters as needed
+model.train(pathway_data, total_examples=model.corpus_count, epochs=model.epochs)
+
+# Generate pathway vectors
+def get_pathway_vector(pathways):
+    vectors = [model.wv[pathway] for pathway in pathways if pathway in model.wv]
+    if vectors:
+        return np.mean(vectors, axis=0)
+    else:
+        return np.zeros(model.vector_size)  # Return zero vector if no pathways found
+
+dgi_p['Pathway_Vector'] = pathway_data.apply(get_pathway_vector)
+
+
+
+merged_df = pd.merge(dgi, dgi_p[['Drug target', 'Pathway_Vector']], left_on='gene_name', right_on='Drug target', how='left')
+
+# Drop the redundant 'Drug target' column
+merged_df = merged_df.drop(columns=['Drug target'])
+
+
+from Bio import Entrez, SeqIO
+
+def fetch_gene_sequence(gene_name, email="your_email@example.com"):
+  """Fetches the gene sequence from NCBI using the provided gene name.
+
+  Args:
+    gene_name: The name of the gene to search for.
+    email: Your email address (required by NCBI for identification).
+
+  Returns:
+    The gene sequence as a string, or None if not found.
+  """
+  Entrez.email = 'panchamisuneeth@gmail.com'  # Always tell NCBI who you are
+
+  try:
+    # Search for the gene in the Nucleotide database
+    handle = Entrez.esearch(db="nucleotide", term=gene_name)
+    record = Entrez.read(handle)
+    handle.close()
+
+    # Get the first ID from the search results
+    if record["IdList"]:
+      gene_id = record["IdList"][0]
+
+      # Fetch the sequence record using the ID
+      handle = Entrez.efetch(db="nucleotide", id=gene_id, rettype="fasta", retmode="text")
+      record = SeqIO.read(handle, format="fasta")
+      handle.close()
+
+      return str(record.seq)
+    else:
+      print(f"Gene '{gene_name}' not found in NCBI database.")
+      return None
+  except Exception as e:
+    print(f"Error fetching sequence: {e}")
+    return None
+
+seq_dict={}
+genes = dgi['gene_name'].unique()
+for i in genes:
+  gene_name = i  # Replace with your desired gene name
+  sequence = fetch_gene_sequence(gene_name)
+  seq_dict[i]=sequence
+
+
+
+import torch
+from transformers import AutoTokenizer, AutoModel, AutoConfig
+tokenizer = AutoTokenizer.from_pretrained("isyslab/DNAFlash")
+model = AutoModel.from_pretrained("isyslab/DNAFlash", trust_remote_code=True)
+class CustomDNAFlash(torch.nn.Module):
+       def __init__(self, pretrained_model, output_dim):
+           super(CustomDNAFlash, self).__init__()
+           self.dnaflash = pretrained_model
+           hidden_size = pretrained_model.config.hidden_size
+           self.projection_layer = torch.nn.Linear(hidden_size, output_dim)
+
+       def forward(self, input_ids, attention_mask):
+           outputs = self.dnaflash(input_ids=input_ids, attention_mask=attention_mask)
+           embeddings = outputs.hidden_states[:, 0]  # Get the CLS token embedding
+           embeddings = embeddings.view(embeddings.size(0), -1)
+           projected_embeddings = self.projection_layer(embeddings)
+           return projected_embeddings
+
+# Create an instance of the custom model
+output_dim = 128  # Set your desired output dimension
+custom_model = CustomDNAFlash(model, output_dim)
+# Assuming you have your gene sequences in a dictionary called 'gene_sequences'
+if torch.cuda.is_available():
+    device = torch.device("cuda")
+    custom_model.to(device)
+else:
+    device = torch.device("cpu")
+    print("Warning: GPU not found. Using CPU instead.")
+gene_vectors = {}
+extra = []
+for gene_name, sequence in seq_dict.items():
+  if len(sequence)>15000:
+      extra.append(gene_name)
+      continue
+  inputs = tokenizer(sequence, add_special_tokens=True, return_tensors="pt", padding=True, truncation=True)
+  inputs = {k: v.to(device) for k, v in inputs.items()}
+  if "token_type_ids" in inputs:
+    del inputs["token_type_ids"]
+
+  with torch.no_grad():
+    gene_vector = custom_model(**inputs)
+  gene_vector_np = gene_vector.cpu().detach().numpy().flatten()
+
+  gene_vectors[gene_name] = gene_vector_np.tolist()
+
+
+dgi['Target Sequence Vector'] = dgi['gene_name'].apply(lambda x: gene_vectors.get(x, None))
+#dgi = dgi.assign(SMILES_Vector=lambda x: dgidb_smiles_to_vect_dict.get(x, None))
+dgi = dgi[dgi['Target Sequence Vector'].notna()]
+dgi = dgi.reset_index(drop=True)
+
+
+int_data = pd.read_csv(“path to drugbank data ").iloc[:,1:]
+int_data = int_data.dropna()
+approval=pd.read_csv(“path to dgidb data”).iloc[:,1:]
+approval = approval[approval['Approved'] == 1]
+app = approval['Drug'].str.lower()
+int_data['Drug name'] = int_data['Drug name'].str.lower()
+common_drugs = list(set(int_data['Drug name']) & set(app))
+print(f"Number of common drugs: {len(common_drugs)}")
+filtered_int_data = int_data[int_data['Drug name'].isin(app)]
+filtered_int_data.reset_index(drop=True, inplace=True)
+print(f"Number of filtered interactions: {len(filtered_int_data)}")
+print(f"Number of unique drugs: {len(filtered_int_data['Drug name'].unique())}")
+print(f"Number of unique genes: {len(filtered_int_data['Drug target'].unique())}")
+
+filtered_int_data = filtered_int_data.rename(columns={'Target sequence vector': 'Seq_Vector','Drug name':'drug_name','Drug target':'gene_name'})
+dgi = dgi.rename(columns={'Target Sequence Vector': 'Seq_Vector'})
+# Combine the two DataFrames row-wise using pd.concat
+combined_df = pd.concat([filtered_int_data, dgi], axis=0)
+combined_df.reset_index(drop=True, inplace=True)
+combined_df['drug_name']=combined_df['drug_name'].str.lower()
+combined_df['gene_name']=combined_df['gene_name'].str.upper()
+combined_df = combined_df.drop_duplicates(subset=['drug_name', 'gene_name'])
+combined_df.reset_index(drop=True, inplace=True)
+drug_list = combined_df['drug_name'].unique()
+gene_list = combined_df['gene_name'].unique()
+num_drugs = len(drug_list)
+num_genes = len(gene_list)
+num_nodes = num_drugs + num_genes
+drug_ids = {drug: i for i, drug in enumerate(drug_list)}
+gene_ids = {gene: i + len(drug_ids) for i, gene in enumerate(gene_list)}
+print(f'Number of unique drugs: {num_drugs}')
+print(f'Number of unique genes: {num_genes}')
+
+
+
+import torch
+import torch.nn.functional as F
+from torch_geometric.data import Data
+import pandas as pd
+import numpy as np
+import os.path as osp
+from sklearn.metrics import roc_auc_score
+import torch_geometric.transforms as T
+from torch_geometric.nn import GCNConv
+import matplotlib.pyplot as plt
+import torch
+import optuna
+from sklearn.metrics import average_precision_score
+import builtins
+from itertools import count
+from sklearn.model_selection import KFold
+import pickle
+from torch_geometric.nn import SAGEConv
+from sklearn.metrics import confusion_matrix, ConfusionMatrixDisplay
+from sklearn.metrics import roc_auc_score, precision_recall_curve, accuracy_score, precision_score, recall_score, roc_curve, auc
+
+import random
+seed = 42  # You can choose any seed value
+np.random.seed(seed)
+random.seed(seed)
+torch.manual_seed(seed)
+torch.cuda.manual_seed(seed)  # If using GPU
+torch.cuda.manual_seed_all(seed)  # If using multiple GPUs
+torch.backends.cudnn.deterministic = True
+torch.backends.cudnn.benchmark = False
+
+approval=pd.read_csv("approved_drugbank_drugs.csv").iloc[:,1:]
+approval = approval[approval['Approved'] == 1]
+app = approval['Drug'].str.lower()
+int_data['Drug name'] = int_data['Drug name'].str.lower()
+common_drugs = list(set(int_data['Drug name']) & set(app))
+print(f"Number of common drugs: {len(common_drugs)}")  # Print the number of common drugs
+filtered_int_data = int_data[int_data['Drug name'].isin(app)]
+
+
+combined_df = pd.concat([filtered_int_data, dgi], axis=0)
+combined_df.reset_index(drop=True, inplace=True)
+combined_df['drug_name']=combined_df['drug_name'].str.lower()
+combined_df['gene_name']=combined_df['gene_name'].str.upper()
+combined_df = combined_df.drop_duplicates(subset=['drug_name', 'gene_name'])
+combined_df.reset_index(drop=True, inplace=True)
+drug_list = combined_df['drug_name'].unique()
+gene_list = combined_df['gene_name'].unique()
+num_drugs = len(drug_list)
+num_genes = len(gene_list)
+num_nodes = num_drugs + num_genes
+drug_ids = {drug: i for i, drug in enumerate(drug_list)}
+gene_ids = {gene: i + len(drug_ids) for i, gene in enumerate(gene_list)}
+print(f'Number of unique drugs: {num_drugs}')
+print(f'Number of unique genes: {num_genes}')
+
+
+import numpy as np
+
+def str_to_vector(vector_str):
+    if isinstance(vector_str, str):  # Check if vector_str is a string
+        try:
+            # Attempt to parse using original method
+            return np.fromstring(vector_str[1:-1], dtype=float, sep=' ')
+        except ValueError:
+            # Handle potential parsing errors
+            try:
+                return np.fromstring(vector_str[1:-1].replace('\n', '').replace('\r', ''), dtype=float, sep=' ')
+            except ValueError:
+                # If still an error, potentially malformed data, return an empty vector or handle differently
+                print(f"Warning: Could not parse '{vector_str}'. Returning an empty vector.")
+                return np.array([])
+    else:
+        # Handle cases where vector_str is not a string (e.g., float)
+        print(f"Warning: Expected string, got {type(vector_str)}. Returning an empty vector.")
+        return np.array([])
+
+def str_to_vector1(vector_str):
+    if isinstance(vector_str, str):  # Check if vector_str is a string
+        try:
+            # Attempt to parse using original method
+            return np.fromstring(vector_str[1:-1], dtype=float, sep=',')
+        except ValueError:
+            # Handle potential parsing errors
+            try:
+                return np.fromstring(vector_str[1:-1].replace('\n', '').replace('\r', ''), dtype=float, sep=' ')
+            except ValueError:
+                # If still an error, potentially malformed data, return an empty vector or handle differently
+                print(f"Warning: Could not parse '{vector_str}'. Returning an empty vector.")
+                return np.array([])
+    else:
+        # Handle cases where vector_str is not a string (e.g., float)
+        print(f"Warning: Expected string, got {type(vector_str)}. Returning an empty vector.")
+        return np.array([])
+
+combined_df['SMILES_Vector'] = combined_df['SMILES_Vector'].apply(str_to_vector)
+combined_df['Pathway_Vector'] = combined_df['Pathway_Vector'].apply(str_to_vector)
+combined_df['Seq_Vector'] = combined_df['Seq_Vector'].apply(str_to_vector1)
+print(len(combined_df['SMILES_Vector'][0]))
+print(len(combined_df['Seq_Vector'][0]))
+print(len(combined_df['Pathway_Vector'][0]))
+
+
+max_len0 = len(combined_df['SMILES_Vector'][0])  # For 'SMILES_Vector'
+max_len1 = len(combined_df['Pathway_Vector'][0]) # For 'Pathway_Vector'
+max_len2 = len(combined_df['Seq_Vector'][0]) # For 'Target sequence vector'
+max_length = max_len0 + max_len1 + max_len2
+
+print(f"Max length of SMILES_Vector: {max_len0}")
+print(f"Max length of Pathway_Vector: {max_len1}")
+print(f"Max length of Target sequence vector: {max_len2}")
+
+
+feature_matrix = np.zeros((num_drugs, max_length))  # Assuming all vectors have the same length
+
+for i, drug in enumerate(drug_list):
+      try:
+           feature_vector = combined_df.loc[combined_df['drug_name']==drug, 'SMILES_Vector'].values[0]
+           feature_vector = np.pad(feature_vector, (0, max_length - len(feature_vector)), 'constant')[:max_length]
+           feature_matrix[i] = feature_vector
+      except IndexError:  # Handle missing drugs
+           print(f"Drug '{drug}' not found in SMILES DataFrame. Using zero vector.")
+drug_features = torch.tensor(feature_matrix, dtype=torch.float)
+g_feature_matrix = np.zeros((num_genes, max_length))
+
+for i, gene in enumerate(gene_list):
+  g_seq_feature = combined_df.loc[combined_df['gene_name']==gene, 'Seq_Vector'].values[0]
+  #g_seq_feature = np.fromstring(g_seq_feature[1:-1], dtype=float, sep=' ')
+  g_seq_feature = np.pad(g_seq_feature, (0, max_len2 - len(g_seq_feature)), 'constant')[:max_len2]
+
+  g_path_feature = combined_df.loc[combined_df['gene_name']==gene, 'Pathway_Vector'].values[0]
+  #g_path_feature = np.fromstring(g_path_feature[1:-1], dtype=float, sep=' ')
+  g_path_feature = np.pad(g_path_feature, (0, max_len1 - len(g_path_feature)), 'constant')[:max_len1]
+
+  g_feature = np.concatenate([g_seq_feature, g_path_feature])
+  g_feature_matrix[i][max_len0:] = g_feature
+
+gene_features = torch.tensor(g_feature_matrix, dtype=torch.float)
+node_features = np.concatenate([drug_features, gene_features], axis=0)
+node_features = torch.tensor(node_features, dtype=torch.float)
+combined_df['drug_name'] = combined_df['drug_name'].map(drug_ids)
+combined_df['gene_name'] = combined_df['gene_name'].map(gene_ids)
+edge_index = torch.tensor(combined_df[['drug_name', 'gene_name']].values.T, dtype=torch.long)
+data = Data(x=node_features, edge_index=edge_index)
+
+def k_fold_split_new(data, k):
+    num_nodes =  data.x.shape[0]
+    pos_edges = data.edge_index.t().tolist()
+    pos_edges = np.array(pos_edges)
+    num_pos=len(pos_edges)
+    pos_edge_set = set(tuple(edge) for edge in pos_edges)
+    neg_edge_set=set()
+    #count=0
+    while len(neg_edge_set) < num_pos:  # Match the number of positive edges
+        src = torch.randint(0, num_drugs, (1,)).item()
+        tgt = torch.randint(num_drugs, num_nodes, (1,)).item()
+        if (src, tgt) not in pos_edge_set:
+          neg_edge_set.add((src, tgt))
+    neg_edges = np.array(list(neg_edge_set))
+
+    test_size = int( 0.1* num_pos)
+    test_pos =  pos_edges[:test_size]
+    pos_edges_set = set(tuple(edge) for edge in pos_edges)
+    test_pos_set = set(tuple(edge) for edge in test_pos)
+    remaining_pos_edges_set = pos_edges_set - test_pos_set
+    pos_edges = np.array(list(remaining_pos_edges_set))
+
+    test_size = int( 0.1* num_pos)
+    test_neg = neg_edges[:test_size]
+    neg_edges_set = set(tuple(edge) for edge in neg_edges)
+    test_neg_set = set(tuple(edge) for edge in test_neg)
+    remaining_neg_edges_set = neg_edges_set - test_neg_set
+    neg_edges = np.array(list(remaining_neg_edges_set))
+    if k==-1:
+      data.test_pos_edge_index = torch.tensor(test_pos.T, dtype=torch.long, device=data.x.device)
+      data.test_neg_edge_index = torch.tensor(test_neg.T, dtype=torch.long, device=data.x.device)
+      return pos_edges, neg_edges
+    if k==0:
+      num_pos = len(pos_edges)
+      val_size = int( 0.1* num_pos)
+      val_pos =  pos_edges[:val_size]
+      pos_edges_set = set(tuple(edge) for edge in pos_edges)
+      val_pos_set = set(tuple(edge) for edge in val_pos)
+      remaining_pos_edges_set = pos_edges_set - val_pos_set
+      pos_edges = np.array(list(remaining_pos_edges_set))
+
+      val_size = int( 0.1* num_pos)
+      val_neg = neg_edges[:val_size]
+      neg_edges_set = set(tuple(edge) for edge in neg_edges)
+      val_neg_set = set(tuple(edge) for edge in val_neg)
+      remaining_neg_edges_set = neg_edges_set - val_neg_set
+      neg_edges = np.array(list(remaining_neg_edges_set))
+
+      num_pos = len(pos_edges)
+      print(f"Positive Edges after splitting test set {num_pos}")
+      print(f"Negative Edges after splitting test set {len(neg_edges)}")
+      data.test_pos_edge_index = torch.tensor(test_pos.T, dtype=torch.long, device=data.x.device)
+      data.test_neg_edge_index = torch.tensor(test_neg.T, dtype=torch.long, device=data.x.device)
+      data.val_pos_edge_index = torch.tensor(val_pos.T, dtype=torch.long, device=data.x.device)
+      data.val_neg_edge_index = torch.tensor(val_neg.T, dtype=torch.long, device=data.x.device)
+      data.train_pos_edge_index = torch.tensor(pos_edges.T, dtype=torch.long, device=data.x.device)
+      data.train_pos_edge_index = data.train_pos_edge_index[:, torch.argsort(data.train_pos_edge_index[1])]
+      data.train_neg_edge_index = torch.tensor(neg_edges.T, dtype=torch.long, device=data.x.device)
+      data.train_neg_edge_index = data.train_neg_edge_index[:, torch.argsort(data.train_neg_edge_index[1])]
+      return
+
+    if k > 0:
+      num_pos = len(pos_edges)
+      labels=np.ones(num_pos)
+      kf = KFold(n_splits=k, shuffle=True, random_state=42)
+      folds = list(kf.split(pos_edges, labels))
+      return folds, pos_edges, labels, neg_edges, test_pos, test_neg
+
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn.calibration import calibration_curve
+
+class GraphSAGE(torch.nn.Module):
+    def __init__(self, in_features, hidden_dim, out_features, num_layers, dropout, aggr_type):
+        super(GraphSAGE, self).__init__()
+
+        self.convs = torch.nn.ModuleList()
+        self.num_layers = num_layers
+        self.dropout = dropout
+        # First layer
+        self.convs.append(SAGEConv(in_features, hidden_dim, aggr=aggr_type))
+
+        # Intermediate layers
+        for _ in range(num_layers - 2):
+            self.convs.append(SAGEConv(hidden_dim, hidden_dim, aggr=aggr_type))
+
+        # Output layer
+        self.convs.append(SAGEConv(hidden_dim, out_features, aggr=aggr_type))
+
+    def encode(self, x, edge_index):
+        for conv in self.convs[:-1]:
+            x = conv(x, edge_index)
+            x = F.relu(x)
+            x = F.dropout(x, p=self.dropout, training=self.training)
+        x = self.convs[-1](x, edge_index)
+        return x
+
+    def decode(self, z, pos_edge_index, neg_edge_index):
+        edge_index = torch.cat([pos_edge_index, neg_edge_index], dim=-1)
+        logits = (z[edge_index[0]] * z[edge_index[1]]).sum(dim=-1)
+        return logits
+
+def get_link_labels(pos_edge_index, neg_edge_index):
+    device = torch.device('cuda')
+    E = pos_edge_index.size(1) + neg_edge_index.size(1)
+    #link_labels = torch.zeros(E, dtype=torch.float, device=pos_edge_index.device)
+    link_labels = torch.zeros(E, dtype=torch.float, device=device)
+    link_labels[:pos_edge_index.size(1)] = 1.
+    return link_labels
+
+def train_SAGE(model, optimizer, data):
+    model.train()
+    optimizer.zero_grad()
+    z = model.encode(data.x, data.train_pos_edge_index)
+    link_logits = model.decode(z, data.train_pos_edge_index, data.train_neg_edge_index)
+    link_label = get_link_labels(data.train_pos_edge_index, data.train_neg_edge_index)
+    #loss = focal_loss(link_logits, link_label)
+    loss = F.binary_cross_entropy_with_logits(link_logits, link_label)
+    link_labels = get_link_labels(data.train_pos_edge_index, data.train_neg_edge_index).cpu().numpy()
+    link_probs = link_logits.sigmoid().detach().cpu().numpy()
+    roc_auc = roc_auc_score(link_labels, link_probs)
+    binary_preds = (link_probs >= 0.5).astype(int)
+    accuracy = accuracy_score(link_labels, binary_preds)
+
+    loss.backward()
+    optimizer.step()
+    return loss.item(),roc_auc, accuracy, z
+
+@torch.no_grad()
+def test_SAGE(model, z, data, prefix, to_plot):
+    model.eval()
+    pos_edge_index = data[f"{prefix}_pos_edge_index"]
+    neg_edge_index = data[f"{prefix}_neg_edge_index"]
+    link_logits = model.decode(z, pos_edge_index, neg_edge_index)
+    link_probs = link_logits.sigmoid().detach().cpu().numpy()
+    link_label = get_link_labels(pos_edge_index, neg_edge_index)
+    #loss = focal_loss(link_logits, link_label)
+    loss = F.binary_cross_entropy_with_logits(link_logits, link_label)
+    link_labels = get_link_labels(pos_edge_index, neg_edge_index).cpu().numpy()
+    # Compute metrics
+    roc_auc = roc_auc_score(link_labels, link_probs)
+    precision, recall, thresholds = precision_recall_curve(link_labels, link_probs)
+    avg_precision = average_precision_score(link_labels, link_probs)
+
+    # Compute F1-scores for different thresholds
+    f1_scores = 2 * (precision * recall) / (precision + recall + 1e-8)
+    best_f1_idx = f1_scores.argmax()
+    best_threshold = thresholds[best_f1_idx]
+    best_f1 = f1_scores[best_f1_idx]
+
+    # Compute classification metrics at best threshold
+    binary_preds = (link_probs >= best_threshold).astype(int)
+    accuracy = accuracy_score(link_labels, binary_preds)
+    precision_at_best = precision_score(link_labels, binary_preds)
+    recall_at_best = recall_score(link_labels, binary_preds)
+    # Generate confusion matrix
+    from sklearn.metrics import confusion_matrix as confusion_matrix_fn
+    cm = confusion_matrix_fn(link_labels, binary_preds)
+
+    if to_plot==1:
+      # Plot confusion matrix
+      disp = ConfusionMatrixDisplay(confusion_matrix=cm)
+      disp.plot()
+      plt.show()
+
+      #Plot F1 score vs Decision Threshold
+      thresholds = np.append(thresholds, thresholds[-1])
+      plt.figure()
+      plt.plot(thresholds, f1_scores, label='F1 Score')
+      plt.xlabel('Threshold')
+      plt.ylabel('F1 Score')
+      plt.title('F1 Score vs. Threshold')
+      plt.legend()
+      plt.grid()
+      plt.show()
+    # Plot Precision-Recall curve
+      plt.figure()
+      plt.plot(recall, precision, label=f"PR Curve")
+      plt.scatter(recall[best_f1_idx], precision[best_f1_idx], color='red', label=f"Best F1={best_f1:.2f}")
+      plt.xlabel("Recall")
+      plt.ylabel("Precision")
+      plt.title("Precision-Recall Curve")
+      plt.legend()
+      plt.grid()
+      plt.show()
+      pr_curve = [recall, precision, best_f1_idx, float(best_f1),avg_precision,thresholds, f1_scores]
+    # Plot ROC curve
+      fpr, tpr, _ = roc_curve(link_labels, link_probs)
+      plt.figure()
+      plt.plot(fpr, tpr, label=f"ROC Curve (AUC = {roc_auc:.2f})")
+      plt.plot([0, 1], [0, 1], linestyle="--", color="gray")
+      plt.xlabel("False Positive Rate")
+      plt.ylabel("True Positive Rate")
+      plt.title("ROC Curve")
+      plt.legend()
+      plt.grid()
+      plt.show()
+      roc_plot = [fpr, tpr, roc_auc]
+
+
+# Assuming:
+      y_true = link_labels
+      y_pred_proba = link_probs
+
+      prob_true, prob_pred = calibration_curve(y_true, y_pred_proba, n_bins=10, strategy='uniform')
+
+# Plot
+      plt.figure(figsize=(8, 6))
+      plt.plot(prob_pred, prob_true, marker='o', label='GraphSAGE')
+      plt.plot([0, 1], [0, 1], linestyle='--', color='gray', label='Perfectly calibrated')
+      plt.xlabel('Mean predicted probability')
+      plt.ylabel('Fraction of positives')
+      plt.title('Calibration Curve (Reliability Diagram)')
+      plt.legend()
+      plt.grid()
+      plt.show()
+    if to_plot==1:
+      return {
+        "loss": loss.item(),
+        "roc_auc": roc_auc,
+        "accuracy": accuracy,
+        "precision": precision_at_best,
+        "recall": recall_at_best,
+        "f1": best_f1,
+        "best_threshold": best_threshold,
+        "pr_curve":pr_curve,
+        "roc_plot":roc_plot
+
+    }
+    else:
+      return {
+        "loss": loss.item(),
+        "roc_auc": roc_auc,
+        "accuracy": accuracy,
+        "precision": precision_at_best,
+        "recall": recall_at_best,
+        "f1": best_f1,
+        "best_threshold": best_threshold
+    }
+
+import optuna
+import torch
+
+def objective(trial):
+    try:
+        # Suggest hyperparameters
+        hidden_dim = trial.suggest_int("hidden_dim", 32, 128, step=32)
+        dropout = trial.suggest_float("dropout", 0.1, 0.5, step=0.1)
+        lr = trial.suggest_float("lr", 1e-4, 1e-2, log=True)
+        num_layers = trial.suggest_int("num_layers", 2, 3)  # Try 2 or 3 layers
+        aggr_type = trial.suggest_categorical("aggr_type", ["mean", "max", "lstm"])  # Try different aggregations
+
+        # Initialize model and optimizer
+        model = GraphSAGE(in_features=data.x.shape[1], hidden_dim=hidden_dim, out_features=hidden_dim,
+                          num_layers=num_layers, dropout=dropout, aggr_type=aggr_type).to(device)
+        optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+
+        best_val_auc = 0
+        accumulation_steps = 2
+
+        for epoch in range(100):  # Limit epochs for tuning
+            total_loss = 0
+            for step in range(accumulation_steps):
+                train_loss, z = train_SAGE(model, optimizer, data)
+                total_loss += train_loss
+
+            total_loss = torch.tensor(total_loss, requires_grad=True, device=device) / accumulation_steps
+            (total_loss / accumulation_steps).backward()
+
+            optimizer.step()
+            optimizer.zero_grad()
+
+            val_metrics = test_SAGE(model, z, data, "val", 0)
+            best_val_auc = max(best_val_auc, val_metrics["roc_auc"])
+
+        # Cleanup: free up memory
+        del model
+        torch.cuda.empty_cache()
+
+        return best_val_auc
+
+    except RuntimeError as e:
+        if "CUDA out of memory" in str(e):
+            print("OOM occurred. Skipping trial.")
+            torch.cuda.empty_cache()
+            return float('-inf')  # Or trial.report() and trial.should_prune() to prune the trial
+
+    except Exception as e:
+        print(f"Error during trial: {e}")
+        return float('-inf')  # In case of any other errors
+
+# Optuna study setup
+k_fold_split_new(data, 0)
+data.edge_index = data.edge_index[:, torch.argsort(data.edge_index[1])]
+
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print(f"Using device: {device}")
+
+# Move data to GPU
+data = data.to(device)
+
+# Run hyperparameter tuning
+study0 = optuna.create_study(direction="maximize")
+study0.optimize(objective, n_trials=50)
+
+# Display best hyperparameters
+print("Best Hyperparameters:", study0.best_params)
+
+
+from sklearn.calibration import CalibratedClassifierCV
+def k_fold_cross_validation_SAGE(data, k, best_hyperparameters):
+    # Suggest hyperparameters
+    hidden_dimn = best_hyperparameters['hidden_dim']
+    dropout = best_hyperparameters['dropout']
+    lr = best_hyperparameters['lr']
+    num_layers = best_hyperparameters['num_layers']
+    aggr_type = best_hyperparameters['aggr_type']
+
+    # Initialize K-Fold
+    k = 5
+
+    folds, pos_edges, labels, neg_edges, test_pos, test_neg = k_fold_split_new(data,k)
+    if torch.cuda.is_available():
+          device = torch.device('cuda')
+          print("GPU is available and being used.")
+    else:
+          device = torch.device('cpu')
+          print("GPU is not available, using CPU instead.")
+
+# Move data to GPU
+    data = data.to(device)
+    data.test_pos_edge_index = torch.tensor(test_pos.T, dtype=torch.long, device=data.x.device)
+    data.test_neg_edge_index = torch.tensor(test_neg.T, dtype=torch.long, device=data.x.device)
+    print(f"Test Positive Edges: {data.test_pos_edge_index.shape[1]}")
+    print(f"Test Negative Edges: {data.test_neg_edge_index.shape[1]}")
+    print(f"Total Positive Edges: {pos_edges.shape[0]}")
+    print(f"Total Negative Edges: {neg_edges.shape[0]}")
+    fold_losses = []
+    fold_auc=[]
+    fold_accuracy=[]
+    fold_precision=[]
+    fold_recall=[]
+    fold_f1=[]
+    fold_threshold=[]
+    all_val_auc =[]
+    all_val_acc=[]
+    all_train_losses = []  # Store train losses for all folds
+    all_val_losses = []
+    all_pr_curve=[]
+    all_roc_curve=[]
+    all_train_auc=[]
+    all_train_acc=[]
+    for fold_idx, (train_idx, val_idx) in enumerate(folds):
+        print(f"Fold {fold_idx + 1}/{k}")
+        kk = fold_idx + 1
+        poss_edges=[]
+        for (i,j) in pos_edges[train_idx]:
+            poss_edges.append((i,j))
+            poss_edges.append((j,i))
+        poss_edges = np.array(poss_edges)
+        negg_edges=[]
+        for (i,j) in neg_edges[train_idx]:
+            negg_edges.append((i,j))
+            negg_edges.append((j,i))
+        negg_edges = np.array(negg_edges)
+
+        data.train_pos_edge_index = torch.tensor(poss_edges.T, dtype=torch.long, device=data.x.device)
+        data.train_pos_edge_index = data.train_pos_edge_index[:, torch.argsort(data.train_pos_edge_index[1])]
+        data.train_neg_edge_index = torch.tensor(negg_edges.T, dtype=torch.long, device=data.x.device)
+        data.train_neg_edge_index = data.train_neg_edge_index[:, torch.argsort(data.train_neg_edge_index[1])]
+        data.val_pos_edge_index = torch.tensor(pos_edges[val_idx].T, dtype=torch.long, device=data.x.device)
+        data.val_neg_edge_index = torch.tensor(neg_edges[val_idx].T, dtype=torch.long, device=data.x.device)
+
+        print(data)
+
+# Move model to GPU (inside the objective function and k_fold_cross_validation_SAGE)
+        model = GraphSAGE(
+                in_features=data.x.shape[1],
+                hidden_dim=hidden_dimn,
+                out_features=hidden_dimn,
+                num_layers=num_layers,
+                dropout=dropout,
+                aggr_type=aggr_type
+                ).to(device)
+
+        optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+
+        # Train and validate
+        train_losses = []  # Store training losses for each epoch
+        train_acc=[]
+        train_auc=[]
+        val_losses=[]
+        val_auc=[]
+        val_acc=[]
+        bestt_val_auc = 0
+        patience = 10  # adjust as needed
+        counter = 0
+        best_model_state = None
+
+        for epoch in range(500):
+            train_loss,t_auc, t_acc, z_SAGE = train_SAGE(model, optimizer, data)
+            train_losses.append(train_loss)
+            train_auc.append(t_auc)
+            train_acc.append(t_acc)
+            res_epoch = test_SAGE(model, z_SAGE, data, "val",0)
+            val_losses.append(res_epoch['loss'])
+            val_auc.append(res_epoch['roc_auc'])
+            val_acc.append(res_epoch['accuracy'])
+
+            #if res_epoch['roc_auc'] > bestt_val_auc:
+            #    bestt_val_auc = res_epoch['roc_auc']
+             #   counter = 0
+              #  best_model_state = model.state_dict()  # save best model
+            #else:
+             #   counter += 1
+              #  if counter >= patience:
+               #     print(f"Early stopping at epoch {epoch+1}")
+                #    break
+
+        #print(best_model_state)
+
+        results = test_SAGE(model, z_SAGE, data, "val",1)
+        all_pr_curve.append(results['pr_curve'])
+        all_roc_curve.append(results['roc_plot'])
+
+        # Display the results
+        print("Results:")
+        print(f"Loss: {results['loss']:.4f}")
+        print(f"AUC: {results['roc_auc']:.4f}")
+        print(f"Accuracy: {results['accuracy']:.4f}")
+        print(f"Precision: {results['precision']:.4f}")
+        print(f"Recall: {results['recall']:.4f}")
+        print(f"F1-Score: {results['f1']:.4f}")
+        print(f"Best Threshold for F1-Score: {results['best_threshold']:.4f}")
+
+
+        all_train_losses.append(train_losses)  # Save the training losses for this fold
+        all_train_auc.append(train_auc)
+        all_train_acc.append(train_acc)
+        all_val_losses.append(val_losses)
+        all_val_auc.append(val_auc)
+        all_val_acc.append(val_acc)
+
+        fold_auc.append(results['roc_auc'])
+        fold_losses.append(results['loss'])
+        fold_accuracy.append(results['accuracy'])
+        fold_precision.append(results['precision'])
+        fold_recall.append(results['recall'])
+        fold_f1.append(results['f1'])
+        fold_threshold.append(results['best_threshold'])
+    plt.figure(figsize=(10, 5))  # Adjust figure size if needed
+    for i, losses in enumerate(all_train_losses):
+        plt.plot(range(1, len(losses) + 1), losses, label=f'Fold {i + 1}')
+    plt.xlabel('Epoch')
+    plt.ylabel('Loss')
+    plt.title('Training Loss Curves')
+    plt.legend()
+    plt.show()
+    plt.figure(figsize=(10, 5))  # Adjust figure size if needed
+    for i, acc in enumerate(all_train_acc):
+        plt.plot(range(1, len(acc) + 1), acc, label=f'Fold {i + 1}')
+    plt.xlabel('Epoch')
+    plt.ylabel('Accuracy')
+    plt.title('Training Accuracy Curves')
+    plt.legend()
+    plt.show()
+
+    plt.figure(figsize=(10, 5))  # Adjust figure size if needed
+    for i, losses in enumerate(all_val_losses):
+        plt.plot(range(1, len(losses) + 1), losses, label=f'Fold {i + 1}')
+    plt.xlabel('Epoch')
+    plt.ylabel('Loss')
+    plt.title('Validation Loss Curves')
+    plt.legend()
+    plt.show()
+    plt.figure()
+    plt.figure(figsize=(10, 5))  # Adjust figure size if needed
+    for i, acc in enumerate(all_val_acc):
+        plt.plot(range(1, len(acc) + 1), acc, label=f'Fold {i + 1}')
+    plt.xlabel('Epoch')
+    plt.ylabel('Accuracy')
+    plt.title('Validation Accuracy Curves')
+    plt.legend()
+    plt.show()
+    plt.figure()
+
+    plt.figure(figsize=(10, 5))  # Adjust figure size if needed
+    for i, auc in enumerate(all_val_auc):
+        plt.plot(range(1, len(auc) + 1), auc, label=f'Fold {i + 1}')
+    plt.xlabel('Epoch')
+    plt.ylabel('AUC')
+    plt.title('Validation AUC Curves')
+    plt.legend()
+    plt.show()
+
+    for i, pr_curve in enumerate(all_pr_curve):
+      #print(pr_curve)
+      plt.plot(pr_curve[0], pr_curve[1], label=f'Fold {i + 1}')
+      best_idx = pr_curve[2]
+      plt.scatter(pr_curve[0][best_idx], pr_curve[1][best_idx], color='red', label=f"Best F1={pr_curve[3]:.2f}\n Average Precision={pr_curve[4]:.2f}")
+    plt.legend(loc='upper left', bbox_to_anchor=(1, 1), borderpad=1)
+    plt.xlabel("Recall")
+    plt.ylabel("Precision")
+    plt.title("Precision-Recall Curve")
+    #plt.legend()
+    plt.grid()
+    plt.show()
+
+    plt.figure()
+    thrshld=0
+    for i, pr_curve in enumerate(all_pr_curve):
+      #print(pr_curve)
+      plt.plot(pr_curve[5], pr_curve[6], label=f'Fold {i + 1}')
+      best_idx = pr_curve[2]
+      thrshld+= pr_curve[5][best_idx]
+      plt.scatter(pr_curve[5][best_idx], pr_curve[6][best_idx], color='red', label=f"Best F1={pr_curve[3]:.2f}")
+    plt.scatter(thrshld/5, 0,color='green', label="Average threshold")
+    plt.xlabel("Threshold")
+    plt.ylabel("F1 Score")
+    plt.title("F1 Score vs. Threshold")
+    plt.legend()
+    plt.grid()
+    plt.show()
+
+    plt.figure()
+    for i, roc_plot in enumerate(all_roc_curve):
+      plt.plot(roc_plot[0], roc_plot[1], label=f"ROC Curve (AUC = {roc_plot[2]:.2f})")
+      plt.plot([0, 1], [0, 1], linestyle="--", color="gray")
+    plt.xlabel("False Positive Rate")
+    plt.ylabel("True Positive Rate")
+    plt.title("ROC Curve")
+    plt.legend()
+    plt.grid()
+    plt.show()
+
+    # Average performance across folds
+    return np.mean(fold_auc),np.mean(fold_losses),np.mean(fold_accuracy),np.mean(fold_precision),np.mean(fold_recall),np.mean(fold_f1),np.mean(fold_threshold),fold_threshold,pos_edges,neg_edges)
+
+# Run k-fold cross-validation
+#torch.device("cuda")
+k = 5  # Number of folds
+#study0_best_params = study0.best_params
+
+average_auc,avg_loss,avg_acc,avg_pre,avg_rec,avg_f1,avg_thre,fold_threshold,pos_edges,neg_edges = k_fold_cross_validation_SAGE(data, k, study0_best_params)
+print(f"Average AUC across {k} folds: {average_auc:.4f}")
+print(f"Average Accuracy across {k} folds: {avg_acc:.4f}")
+print(f"Average Precision across {k} folds: {avg_pre:.4f}")
+print(f"Average Recall across {k} folds: {avg_rec:.4f}")
+print(f"Average F1-Score across {k} folds: {avg_f1:.4f}")
+print(f"Average Best Threshold for F1-Score across {k} folds: {avg_thre:.4f}")
+
+from operator import pos
+if torch.cuda.is_available():
+  device = torch.device('cuda')
+  print("GPU is available and being used.")
+else:
+  device = torch.device('cpu')
+  print("GPU is not available, using CPU instead.")
+
+# Move data to GPU
+
+model = GraphSAGE(in_features=data.x.shape[1], hidden_dim=study0_best_params['hidden_dim'], out_features=study0_best_params['hidden_dim'],
+                      num_layers=study0_best_params['num_layers'], dropout=study0_best_params['dropout'], aggr_type=study0_best_params['aggr_type']).to(device)
+optimizer = torch.optim.Adam(model.parameters(), lr=study0_best_params['lr'])
+pos_edges,neg_edges = k_fold_split_new(data,-1)
+
+##########################################new code#####################################################3
+poss_edges=[]
+for (i,j) in pos_edges:
+  poss_edges.append([i,j])
+  poss_edges.append([j,i])
+  poss_edges.append([i,i])
+  poss_edges.append([j,j])
+poss_edges=np.array(poss_edges)
+data.train_pos_edge_index=torch.tensor(pos_edges.T, dtype=torch.long, device=data.x.device)
+data.train_neg_edge_index=torch.tensor(neg_edges.T, dtype=torch.long, device=data.x.device)
+data.train_pos_edge_index = data.train_pos_edge_index[:, torch.argsort(data.train_pos_edge_index[1])]
+data.train_neg_edge_index = data.train_neg_edge_index[:, torch.argsort(data.train_neg_edge_index[1])]
+data = data.to(device)
+for epoch in range(500):
+  train_loss,t_auc, t_acc, z = train_SAGE(model, optimizer, data)
+#
+torch.save(z, 'z10.pt')
+
+
+edge_index = torch.cat([data.test_pos_edge_index, data.test_neg_edge_index], dim=-1)
+logits = (z[edge_index[0]] * z[edge_index[1]]).sum(dim=-1)
+link_probs = logits.sigmoid().detach().cpu().numpy()
+link_labels = get_link_labels(data.test_pos_edge_index, data.test_neg_edge_index).cpu().numpy()
+sorted_indices = np.argsort(link_probs)[::-1]  # Sort in descending order
+
+# Number of top interactions to display
+top_k = 20
+
+print("\nTop Predicted Drug-Gene Interactions:")
+print("=" * 50)
+print(f"{'Rank':<5} {'Drug':<20} {'Gene':<20} {'Score':<10} {'Label'}")
+print("=" * 50)
+
+for rank, idx in enumerate(sorted_indices[:top_k]):
+    drug_idx = edge_index[0, idx].item()  # Source node (drug)
+    gene_idx = edge_index[1, idx].item()  # Target node (gene)
+    score = link_probs[idx]
+    true_label = link_labels[idx]  # Ground truth (1: real, 0: negative)
+
+    # Get the actual drug and gene names from index mapping
+    if drug_idx < num_drugs:
+      drug_name = names[drug_idx] #if drug_idx in drug_id_to_name else f"Drug_{drug_idx}"
+      gene_name = names[gene_idx]
+    else:
+      drug_name = names[gene_idx]
+      gene_name = names[drug_idx]
+
+    print(f"{rank+1:<5} {drug_name:<20} {gene_name:<20} {score:.4f}   {true_label}")
+
+print("=" * 50)
+
+
+
+############################
+
+  # Compute metrics at the best threshold
+###########################################################
+binary_preds = (link_probs >= avg_thre).astype(int)
+accuracy = accuracy_score(link_labels, binary_preds)
+precision_at_best = precision_score(link_labels, binary_preds)
+recall_at_best = recall_score(link_labels, binary_preds)
+#########################################################
+print(f"Accuracy: {accuracy:.4f}")
+print(f"Precision: {precision_at_best:.4f}")
+print(f"Recall: {recall_at_best:.4f}")
+print(f"F1-Score: {2 * (precision_at_best * recall_at_best) / (precision_at_best + recall_at_best):.4f}")
+###########################################################
+precision, recall, _ = precision_recall_curve(link_labels, link_probs)
+avg_precision = average_precision_score(link_labels, link_probs)
+F1 = 2 * (precision_at_best * recall_at_best) / (precision_at_best + recall_at_best)
+print("F: ", F1)
+plt.figure()
+plt.plot(recall, precision, label=f'PR Curve (AP = {avg_precision:.4f})')
+plt.xlabel('Recall')
+plt.ylabel('Precision')
+plt.title('Precision-Recall Curve')
+plt.legend()
+plt.show()#######
+
+fpr, tpr, _ = roc_curve(link_labels, link_probs)
+roc_auc = auc(fpr, tpr)
+plt.figure()
+plt.plot(fpr, tpr, label=f'ROC Curve (AUC = {roc_auc:.4f})')
+plt.plot([0, 1], [0, 1], 'k--', label='Random Guess')
+plt.xlabel('False Positive Rate')
+plt.ylabel('True Positive Rate')
+plt.title('ROC Curve')
+plt.legend()
+plt.show()
+from sklearn.metrics import confusion_matrix as confusion_matrix_fn
+cfm=confusion_matrix_fn(link_labels, binary_preds)
+disp = ConfusionMatrixDisplay(confusion_matrix=cfm)
+disp.plot()
+plt.show()
+
+
+
+
+
